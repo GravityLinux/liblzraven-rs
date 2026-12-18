@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+[package]
+name = "liblzraven"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "Clean-room Rust decoder for Apple LZRAVEN (COMPRESSION_LZRAVEN, 0xD05) streams and pbzm containers"
+repository = "https://github.com/gravitylinux/liblzraven-rs"
+keywords = ["compression", "lzraven", "pbzm", "rans", "decoder"]
+categories = ["compression", "encoding"]
+
+[lib]
+name = "lzraven"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "lzraven"
+path = "src/bin/lzraven.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
