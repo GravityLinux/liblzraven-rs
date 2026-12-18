@@ -320,4 +320,11 @@ fn test_encoder_and_pbzm_self_roundtrip() {
         );
         assert_eq!(decode(&c_raw).unwrap(), sample);
     }
+
+    // Presets: fast(), default(), best()
+    let preset_data = b"The quick brown fox jumps over the lazy dog. 0123456789\n".repeat(400);
+    for opts in [EncodeOptions::fast(), EncodeOptions::default(), EncodeOptions::best()] {
+        let comp = encode_with_options(&preset_data, opts);
+        assert_eq!(decode(&comp).unwrap(), preset_data);
+    }
 }

@@ -125,17 +125,65 @@ pub fn forward_bcj_arm64(buf: &mut [u8], block_start: usize, block_len: usize, p
     }
 }
 
+/// Lightweight fixed-size open-addressed hash set for counting repeated BCJ target addresses.
+///
+/// Tracks whether a 32-bit key has been seen before with zero heap allocation.
+struct TinySeenSet {
+    slots: [u32; 2048],
+}
+
+impl TinySeenSet {
+    const EMPTY: u32 = u32::MAX;
+
+    #[inline]
+    fn new() -> Self {
+        Self {
+            slots: [Self::EMPTY; 2048],
+        }
+    }
+
+    /// Insert `key` (remapped so `u32::MAX` is avoided); returns `true` if `key` was already present.
+    #[inline(always)]
+    fn insert_was_seen(&mut self, key: u32) -> bool {
+        let k = if key == Self::EMPTY { 0xFFFF_FFFE } else { key };
+        let h = ((k.wrapping_mul(2654435761)) >> 21) as usize;
+        // 2-way probe keeps lookup O(1) while handling collisions cleanly.
+        let s0 = self.slots[h];
+        if s0 == k {
+            return true;
+        }
+        let h1 = (h + 1) & 2047;
+        let s1 = self.slots[h1];
+        if s1 == k {
+            return true;
+        }
+        if s0 == Self::EMPTY {
+            self.slots[h] = k;
+        } else {
+            self.slots[h1] = k;
+        }
+        false
+    }
+}
+
 /// Heuristically detect whether a block benefits from ARM64 (and its best alignment phase `0..3`)
-/// and/or x86 BCJ filtering.
+/// and/or x86 BCJ filtering by measuring target deduplication gain.
 pub fn detect_bcj_flags(block: &[u8]) -> u16 {
     if block.len() < BCJ_MIN_BLOCK_LEN {
         return 0;
     }
+
     let mut flags = 0u16;
 
-    // Count ARM64 BL + ADRP hits per alignment phase 0..3
-    let mut arm_counts = [0usize; 4];
-    for (phase, count) in arm_counts.iter_mut().enumerate() {
+    // 1. ARM64: evaluate target deduplication gain for each alignment phase 0..4.
+    let mut arm_gains = [0usize; 4];
+    let mut arm_hits = [0usize; 4];
+    for phase in 0..4usize {
+        let mut raw_seen = TinySeenSet::new();
+        let mut abs_seen = TinySeenSet::new();
+        let mut raw_dups = 0usize;
+        let mut abs_dups = 0usize;
+        let mut hits = 0usize;
         let mut off = phase;
         while off + 4 <= block.len() {
             let w = u32::from_le_bytes([
@@ -146,30 +194,60 @@ pub fn detect_bcj_flags(block: &[u8]) -> u16 {
             ]);
             if (w & 0xFC00_0000) == 0x9400_0000 {
                 let top3 = w & 0x0380_0000;
-                if (top3 == 0 || top3 == 0x0380_0000) && (w & 0x00FF_FFFF) != 0 {
-                    *count += 1;
+                if top3 == 0 || top3 == 0x0380_0000 {
+                    let raw = w & 0x00FF_FFFF;
+                    let abs = raw.wrapping_add((off >> 2) as u32) & 0x00FF_FFFF;
+                    hits += 1;
+                    if raw_seen.insert_was_seen(raw) {
+                        raw_dups += 1;
+                    }
+                    if abs_seen.insert_was_seen(abs) {
+                        abs_dups += 1;
+                    }
                 }
             } else if (w & 0x9F00_0000) == 0x9000_0000 {
                 let mid2 = (w >> 22) & 3;
                 if mid2 == 0 || mid2 == 3 {
-                    *count += 1;
+                    let immlo = (w >> 29) & 3;
+                    let immhi = (w >> 5) & 0x3_FFFF;
+                    let r20 = (immhi << 2) | immlo;
+                    let v20 = r20.wrapping_add((off >> 12) as u32) & 0xF_FFFF;
+                    // Tag ADRP keys with bit 24 so they stay disjoint from BL keys.
+                    let raw_k = r20 | 0x0100_0000;
+                    let abs_k = v20 | 0x0100_0000;
+                    hits += 1;
+                    if raw_seen.insert_was_seen(raw_k) {
+                        raw_dups += 1;
+                    }
+                    if abs_seen.insert_was_seen(abs_k) {
+                        abs_dups += 1;
+                    }
                 }
             }
             off += 4;
         }
+        arm_hits[phase] = hits;
+        arm_gains[phase] = abs_dups.saturating_sub(raw_dups);
     }
-    let (best_phase, &best_arm) = arm_counts
+    let (best_phase, &best_gain) = arm_gains
         .iter()
         .enumerate()
-        .max_by_key(|&(_, c)| c)
+        .max_by_key(|&(_, g)| g)
         .unwrap();
-    let other_avg = (arm_counts.iter().sum::<usize>() - best_arm) / 3;
-    // Require both meaningful density (>= 1 per 256 bytes and >= 16 hits) and clear phase dominance
-    if best_arm >= 16 && best_arm * 256 >= block.len() && best_arm >= other_avg.saturating_mul(2) + 8 {
+    let other_avg = (arm_gains.iter().sum::<usize>() - best_gain) / 3;
+    let min_arm_gain = (block.len() / 8192).max(16);
+    if best_gain >= min_arm_gain
+        && best_gain >= other_avg.saturating_mul(2) + 12
+        && arm_hits[best_phase] >= 24
+    {
         flags |= FLAG_BCJ_ARM64 | ((best_phase as u16) << 10);
     }
 
-    // Count x86 E8/E9 matching hits
+    // 2. x86: evaluate E8/E9 target deduplication gain.
+    let mut x86_raw_seen = TinySeenSet::new();
+    let mut x86_abs_seen = TinySeenSet::new();
+    let mut x86_raw_dups = 0usize;
+    let mut x86_abs_dups = 0usize;
     let mut x86_hits = 0usize;
     let mut i = 0usize;
     let end = block.len() - 4;
@@ -179,8 +257,14 @@ pub fn detect_bcj_flags(block: &[u8]) -> u16 {
             let msb = block[i + 4];
             if msb == 0x00 || msb == 0xFF {
                 let val = u32::from_le_bytes([block[i + 1], block[i + 2], block[i + 3], msb]);
-                if val != 0 && val != u32::MAX {
-                    x86_hits += 1;
+                let raw25 = val & 0x01FF_FFFF;
+                let abs25 = val.wrapping_add((i + 1) as u32) & 0x01FF_FFFF;
+                x86_hits += 1;
+                if x86_raw_seen.insert_was_seen(raw25) {
+                    x86_raw_dups += 1;
+                }
+                if x86_abs_seen.insert_was_seen(abs25) {
+                    x86_abs_dups += 1;
                 }
             }
             i += 4;
@@ -188,7 +272,13 @@ pub fn detect_bcj_flags(block: &[u8]) -> u16 {
             i += 1;
         }
     }
-    if x86_hits >= 16 && x86_hits * 256 >= block.len() && (flags == 0 || x86_hits >= best_arm / 2) {
+    let x86_gain = x86_abs_dups.saturating_sub(x86_raw_dups);
+    let min_x86_gain = (block.len() / 16384).max(16);
+    if x86_gain >= min_x86_gain
+        && x86_hits >= 24
+        && x86_abs_dups * 10 >= x86_hits
+        && x86_abs_dups > x86_raw_dups + 12
+    {
         flags |= FLAG_BCJ_X86;
     }
 

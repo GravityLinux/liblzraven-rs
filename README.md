@@ -34,11 +34,15 @@ C-ABI shared/static library exports for easy integration from C or Python
     `state >> 32 == 1` check)
   - Full 588-CDF + 56-binary-prob adaptive model, 14-state DFA, 3-depth matched
     literals, length ladders (`0..=330`), all 7 distance classes (`0..=6`), and
-    repeat-distance slots `rep0..rep3` with hash-chain + 1-step lazy LZ77 matching
+    repeat-distance slots `rep0..rep3` paired with a BT4 + 2B/3B-chain match
+    finder and an LZMA-style articulation-point optimal DP parser over live
+    fixed-point rANS bit costs (`EncodeOptions::default()` beats macOS 27.3
+    `libcompression` on both local and 128 MiB OTA corpora; `EncodeOptions::fast()`
+    and `EncodeOptions::best()` presets also available)
   - Forward (pre-stream) and inverse (deferred post-stream) **ARM64 BCJ** (`BL` +
     `ADRP` with alignment phase bits `[11:10]`) and **x86 BCJ** (`E8`/`E9` with
-    25-bit signed wraparound), including automatic per-block BCJ detection and
-    combined `0x006` / raw+BCJ (`0x003`, `0x005`, `0x007`) modes
+    25-bit signed wraparound), including automatic target-deduplication per-block
+    BCJ detection and combined `0x006` / raw+BCJ (`0x003`, `0x005`, `0x007`) modes
 - **`pbzm` container encoder, decoder & HTTP-Range chunk probing:**
   - `encode_pbzm`, `encode_pbzm_with_options`, `decode_pbzm`, `list_pbzm_chunks`,
     `PbzmReader<R>`, `decode_pbzm_chunk`
