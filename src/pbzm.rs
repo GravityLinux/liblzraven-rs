@@ -12,7 +12,11 @@
 use std::io::Read;
 
 use crate::decoder::{decode_prefix, decode_with_limit, LZRAVEN_MAGIC};
+use crate::encoder::{encode_with_options, EncodeOptions};
 use crate::error::Error;
+
+/// Default `pbzm` nominal chunk size (8 MiB, matching Apple OS 27+ OTA payloads).
+pub const DEFAULT_PBZM_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 /// 4-byte `pbzm` container magic.
 pub const PBZM_MAGIC: [u8; 4] = *b"pbzm";
@@ -239,4 +243,46 @@ impl<R: Read> PbzmReader<R> {
         let dec = decode_pbzm_chunk(&self.chunk_buf, Some(unc_usize))?;
         Ok(Some(dec))
     }
+}
+
+/// Encode `input` into a `pbzm` container using default 8 MiB chunk size and [`EncodeOptions`].
+pub fn encode_pbzm(input: &[u8]) -> Vec<u8> {
+    encode_pbzm_with_options(input, DEFAULT_PBZM_CHUNK_SIZE, EncodeOptions::default())
+}
+
+/// Encode `input` into a `pbzm` container with explicit `chunk_size` and [`EncodeOptions`].
+///
+/// Each chunk is compressed independently as an LZRAVEN stream; if compression does not
+/// shrink a chunk (`comp.len() >= chunk.len()`), the chunk is stored raw (`comp_size == unc_size`)
+/// per standard `pbzm`/`pbzx` convention.
+pub fn encode_pbzm_with_options(
+    input: &[u8],
+    chunk_size: usize,
+    opts: EncodeOptions,
+) -> Vec<u8> {
+    let chunk_size = chunk_size.max(1);
+    let mut out = Vec::with_capacity((input.len() / 2).max(32));
+    out.extend_from_slice(&PBZM_MAGIC);
+    out.extend_from_slice(&(chunk_size as u64).to_be_bytes());
+
+    let mut off = 0usize;
+    while off < input.len() {
+        let end = (off + chunk_size).min(input.len());
+        let chunk = &input[off..end];
+        let comp = encode_with_options(chunk, opts);
+        let unc_u64 = chunk.len() as u64;
+        if comp.len() < chunk.len() {
+            out.extend_from_slice(&unc_u64.to_be_bytes());
+            out.extend_from_slice(&(comp.len() as u64).to_be_bytes());
+            out.extend_from_slice(&comp);
+        } else {
+            // Stored raw convention: comp_size == unc_size
+            out.extend_from_slice(&unc_u64.to_be_bytes());
+            out.extend_from_slice(&unc_u64.to_be_bytes());
+            out.extend_from_slice(chunk);
+        }
+        off = end;
+    }
+
+    out
 }

@@ -208,3 +208,173 @@ impl<'a> RansDecoder<'a> {
         Ok(tail)
     }
 }
+
+/// Compact recorded rANS operation for two-pass adaptive encoding.
+#[derive(Debug, Clone, Copy)]
+enum RansOp {
+    Sym { slot: u8, cum: u16, freq: u16 },
+    Bypass { slot: u8, val: u32, nbits: u8 },
+}
+
+/// 8-way interleaved adaptive rANS encoder (exact mirror of [`RansDecoder`]).
+///
+/// Records symbol probability intervals `(cum, freq)` and bypass fields during the forward
+/// model-adaptation pass, then encodes them backwards into the 8 rANS states seeded with the
+/// uncoded 32-byte block tail and packs `st[1..=7]` into `st[0]` to emit the forward `u32` stream.
+pub struct RansEncoder {
+    ops: Vec<RansOp>,
+    slot: usize,
+}
+
+impl RansEncoder {
+    pub fn with_capacity(ops_cap: usize) -> Self {
+        Self {
+            ops: Vec::with_capacity(ops_cap),
+            slot: 0,
+        }
+    }
+
+    /// Record a raw uniform `nbits`-bit bypass value (`0..=32`) on the next round-robin slot.
+    #[inline(always)]
+    pub fn encode_bypass(&mut self, val: u32, nbits: u32) {
+        debug_assert!(nbits <= 32);
+        let s = self.slot;
+        self.slot = (s + 1) & 7;
+        if nbits > 0 {
+            let mask = if nbits == 32 { u32::MAX } else { (1u32 << nbits) - 1 };
+            self.ops.push(RansOp::Bypass {
+                slot: s as u8,
+                val: val & mask,
+                nbits: nbits as u8,
+            });
+        }
+    }
+
+    /// Record an adaptive binary symbol (`bit = true` for match `[0, p)`, `false` for literal `[p, 16384)`),
+    /// updating `prob` identically to [`RansDecoder::decode_binary`].
+    #[inline(always)]
+    pub fn encode_binary(&mut self, prob: &mut u16, bit: bool) {
+        let s = self.slot;
+        self.slot = (s + 1) & 7;
+        let p = *prob;
+        if bit {
+            self.ops.push(RansOp::Sym {
+                slot: s as u8,
+                cum: 0,
+                freq: p,
+            });
+            *prob = p.wrapping_add(((PROB_SCALE as u16) - p) >> 5);
+        } else {
+            self.ops.push(RansOp::Sym {
+                slot: s as u8,
+                cum: p,
+                freq: (PROB_SCALE as u16) - p,
+            });
+            *prob = p.wrapping_sub(p >> 5);
+        }
+    }
+
+    /// Record an adaptive 16-ary symbol `sym` (`0..16`) from `cdf` and adapt `cdf` at `rate`,
+    /// identically to [`RansDecoder::decode_sym16`].
+    #[inline(always)]
+    pub fn encode_sym16(&mut self, cdf: &mut Cdf16, sym: usize, rate: u32) {
+        debug_assert!(sym < 16);
+        let s = self.slot;
+        self.slot = (s + 1) & 7;
+        let cum = if sym == 0 { 0u16 } else { cdf[sym - 1] };
+        let freq = cdf[sym] - cum;
+        debug_assert!(freq > 0);
+        self.ops.push(RansOp::Sym {
+            slot: s as u8,
+            cum,
+            freq,
+        });
+        update_cdf16(cdf, sym, rate);
+    }
+
+    /// Finalize the coded block by encoding all recorded ops backwards onto the 32-byte uncoded tail
+    /// and packing the 8-state initialization header, returning the forward little-endian byte payload.
+    pub fn finish(&self, tail: &[u8; 32]) -> Vec<u8> {
+        let mut st = [0u64; 8];
+        for i in 0..8 {
+            let w = u32::from_le_bytes([
+                tail[i * 4],
+                tail[i * 4 + 1],
+                tail[i * 4 + 2],
+                tail[i * 4 + 3],
+            ]) as u64;
+            st[i] = RANS_LOW | w;
+        }
+
+        let mut rev_words: Vec<u32> = Vec::with_capacity(self.ops.len() / 2 + 16);
+
+        for &op in self.ops.iter().rev() {
+            match op {
+                RansOp::Sym { slot, cum, freq } => {
+                    let s = slot as usize;
+                    let f = freq as u64;
+                    let limit = f << 50;
+                    let mut x = st[s];
+                    while x >= limit {
+                        rev_words.push(x as u32);
+                        x >>= 32;
+                    }
+                    let q = x / f;
+                    let r = x - q * f;
+                    st[s] = (q << PROB_BITS) + r + (cum as u64);
+                }
+                RansOp::Bypass { slot, val, nbits } => {
+                    let s = slot as usize;
+                    let nb = nbits as u32;
+                    let limit = 1u64 << (64 - nb);
+                    let mut x = st[s];
+                    while x >= limit {
+                        rev_words.push(x as u32);
+                        x >>= 32;
+                    }
+                    st[s] = (x << nb) | (val as u64);
+                }
+            }
+        }
+
+        // Pack st[7] down to st[1] into st[0] using reverse bypasses (hi: k, k: 5, lo: 32).
+        let mut x0 = st[0];
+        let mut push_bypass0 = |val: u64, nb: u32| {
+            if nb == 0 {
+                return;
+            }
+            let limit = 1u64 << (64 - nb);
+            while x0 >= limit {
+                rev_words.push(x0 as u32);
+                x0 >>= 32;
+            }
+            x0 = (x0 << nb) | val;
+        };
+
+        for i in (1..8).rev() {
+            let xi = st[i];
+            let lo = xi & 0xFFFF_FFFF;
+            let hi_full = xi >> 32;
+            debug_assert!(hi_full >= 1);
+            let k = 63 - hi_full.leading_zeros();
+            let hi_mask = if k == 0 { 0 } else { (1u64 << k) - 1 };
+            let hi = hi_full & hi_mask;
+            push_bypass0(hi, k);
+            push_bypass0(k as u64, 5);
+            push_bypass0(lo, 32);
+        }
+
+        // Drain x0 until it fits in words[0] (< 2^32)
+        while x0 >= RANS_LOW {
+            rev_words.push(x0 as u32);
+            x0 >>= 32;
+        }
+        rev_words.push(x0 as u32);
+
+        let mut payload = Vec::with_capacity(rev_words.len() * 4);
+        for &w in rev_words.iter().rev() {
+            payload.extend_from_slice(&w.to_le_bytes());
+        }
+        payload
+    }
+}

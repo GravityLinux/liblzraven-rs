@@ -4,6 +4,7 @@
 use std::slice;
 
 use crate::decoder::{decode_into, decode_prefix};
+use crate::encoder::encode;
 use crate::pbzm::decode_pbzm_chunk;
 
 /// Decode a complete LZRAVEN stream from `src[..src_len]` into `dst[..dst_cap]`.
@@ -107,4 +108,43 @@ pub unsafe extern "C" fn lzraven_decode_pbzm_chunk(
         }
         _ => 0,
     }
+}
+
+/// Encode `src[..src_len]` as an LZRAVEN (`0xD05`) stream into `dst[..dst_cap]`.
+///
+/// Returns the compressed byte count written to `dst`, or `0` if `dst_cap` is too small
+/// or pointers are invalid.
+///
+/// # Safety
+/// - `src` must be valid for reads of `src_len` bytes (or null if `src_len == 0`).
+/// - `dst` must be valid for writes of `dst_cap` bytes (or null if `dst_cap == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn lzraven_encode(
+    dst: *mut u8,
+    dst_cap: usize,
+    src: *const u8,
+    src_len: usize,
+) -> usize {
+    if src.is_null() && src_len > 0 {
+        return 0;
+    }
+    if dst.is_null() && dst_cap > 0 {
+        return 0;
+    }
+    let src_slice = if src_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(src, src_len)
+    };
+    let dst_slice = if dst_cap == 0 {
+        &mut []
+    } else {
+        slice::from_raw_parts_mut(dst, dst_cap)
+    };
+    let comp = encode(src_slice);
+    if comp.len() > dst_slice.len() {
+        return 0;
+    }
+    dst_slice[..comp.len()].copy_from_slice(&comp);
+    comp.len()
 }

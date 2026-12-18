@@ -49,6 +49,7 @@ const MAT_CMD_CDF_INIT: Cdf16 = make_cdf_from_counts(MAT_STATE_COUNT);
 ///   `rep_esc10` = 1, `rep_rung2[4]` = 4, `rep_esc14` = 1, `dist_d1[7]` = 7, `dist_d2[7]` = 7)
 ///
 /// Total 16-ary CDFs = 14 + 512 + 62 = 588.
+#[derive(Clone)]
 pub struct DecoderModel {
     pub is_match: [[u16; 4]; 14],
     pub cmd: [Cdf16; 14],

@@ -8,13 +8,16 @@ use std::process;
 
 use lzraven::{
     decode, decode_pbzm_chunk, decode_pbzm_chunk_prefix, decode_prefix, decode_with_limit,
-    inspect_stream, list_pbzm_chunks, PbzmReader,
+    encode_pbzm_with_options, encode_with_options, inspect_stream, list_pbzm_chunks, BcjMode,
+    EncodeOptions, PbzmReader, DEFAULT_PBZM_CHUNK_SIZE,
 };
 
 fn usage() -> ! {
     eprintln!(
         "Usage:
+  lzraven encode      [-i FILE] [-o FILE] [--bcj auto|none|arm64|x86|both] [--phase 0..3] [--window N]
   lzraven decode      [-i FILE] [-o FILE] [--max-output N] [--prefix N]
+  lzraven pbzm-encode [-i FILE] [-o FILE] [--chunk-size N] [--bcj auto|none|arm64|x86|both]
   lzraven pbzm-decode [-i FILE] [-o FILE]
   lzraven pbzm-chunk  [-i FILE] [-o FILE] [--expected N] [--prefix N]
   lzraven pbzm-list   [-i FILE]
@@ -63,6 +66,10 @@ fn main() {
     let mut max_output: Option<usize> = None;
     let mut expected: Option<usize> = None;
     let mut prefix: Option<usize> = None;
+    let mut bcj_arg: Option<String> = None;
+    let mut phase: u8 = 0;
+    let mut window: Option<usize> = None;
+    let mut chunk_size: usize = DEFAULT_PBZM_CHUNK_SIZE;
 
     let mut i = 2;
     while i < args.len() {
@@ -92,6 +99,26 @@ fn main() {
                 if i >= args.len() { usage(); }
                 prefix = Some(args[i].parse().unwrap_or_else(|_| usage()));
             }
+            "--bcj" => {
+                i += 1;
+                if i >= args.len() { usage(); }
+                bcj_arg = Some(args[i].clone());
+            }
+            "--phase" => {
+                i += 1;
+                if i >= args.len() { usage(); }
+                phase = args[i].parse().unwrap_or_else(|_| usage());
+            }
+            "--window" => {
+                i += 1;
+                if i >= args.len() { usage(); }
+                window = Some(args[i].parse().unwrap_or_else(|_| usage()));
+            }
+            "--chunk-size" => {
+                i += 1;
+                if i >= args.len() { usage(); }
+                chunk_size = args[i].parse().unwrap_or_else(|_| usage());
+            }
             "-h" | "--help" => usage(),
             other if input.is_none() && !other.starts_with('-') => {
                 input = Some(other.to_string());
@@ -101,7 +128,38 @@ fn main() {
         i += 1;
     }
 
+    let make_enc_opts = || {
+        let bcj = match bcj_arg.as_deref() {
+            None | Some("auto") => BcjMode::Auto,
+            Some("none") => BcjMode::None,
+            Some("arm64") => BcjMode::ForceArm64(phase & 3),
+            Some("x86") => BcjMode::ForceX86,
+            Some("both") => BcjMode::ForceBoth(phase & 3),
+            _ => usage(),
+        };
+        let mut opts = EncodeOptions {
+            bcj,
+            ..EncodeOptions::default()
+        };
+        if let Some(w) = window {
+            opts.window_size = w;
+        }
+        opts
+    };
+
     let res: Result<(), Box<dyn std::error::Error>> = match cmd {
+        "encode" => (|| {
+            let data = read_input(input.as_deref())?;
+            let out = encode_with_options(&data, make_enc_opts());
+            write_output(output.as_deref(), &out)?;
+            Ok(())
+        })(),
+        "pbzm-encode" => (|| {
+            let data = read_input(input.as_deref())?;
+            let out = encode_pbzm_with_options(&data, chunk_size, make_enc_opts());
+            write_output(output.as_deref(), &out)?;
+            Ok(())
+        })(),
         "decode" => (|| {
             let data = read_input(input.as_deref())?;
             let out = if let Some(n) = prefix {

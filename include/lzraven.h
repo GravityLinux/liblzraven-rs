@@ -48,6 +48,17 @@ size_t lzraven_decode_pbzm_chunk(
     size_t expected_unc
 );
 
+/**
+ * Encode src[0..src_len) into an LZRAVEN (0xD05) stream inside dst[0..dst_cap).
+ * Returns compressed byte count, or 0 if dst_cap is insufficient.
+ */
+size_t lzraven_encode(
+    uint8_t *dst,
+    size_t dst_cap,
+    const uint8_t *src,
+    size_t src_len
+);
+
 #ifdef __cplusplus
 }
 #endif

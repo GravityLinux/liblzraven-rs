@@ -15,6 +15,7 @@
 
 pub mod bcj;
 pub mod decoder;
+pub mod encoder;
 pub mod error;
 pub mod ffi;
 pub mod model;
@@ -25,8 +26,13 @@ pub use decoder::{
     decode, decode_into, decode_prefix, decode_with_limit, decode_with_options, inspect_stream,
     quantized_dict_size, BlockHeaderInfo, DecodeOptions, StreamInfo, LZRAVEN_MAGIC,
 };
+pub use encoder::{
+    encode, encode_with_options, select_dict_index, BcjMode, EncodeOptions, DEFAULT_WINDOW_SIZE,
+};
 pub use error::Error;
 pub use pbzm::{
-    decode_pbzm, decode_pbzm_chunk, decode_pbzm_chunk_prefix, is_lzraven_stream, list_pbzm_chunks,
-    parse_pbzm_chunk_header, parse_pbzm_header, PbzmChunkEntry, PbzmHeader, PbzmReader, PBZM_MAGIC,
+    decode_pbzm, decode_pbzm_chunk, decode_pbzm_chunk_prefix, encode_pbzm,
+    encode_pbzm_with_options, is_lzraven_stream, list_pbzm_chunks, parse_pbzm_chunk_header,
+    parse_pbzm_header, PbzmChunkEntry, PbzmHeader, PbzmReader, DEFAULT_PBZM_CHUNK_SIZE,
+    PBZM_MAGIC,
 };

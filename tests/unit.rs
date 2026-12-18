@@ -4,9 +4,11 @@
 use std::io::Cursor;
 
 use lzraven::{
+    bcj::{apply_forward_bcj, apply_inverse_bcj},
     decode, decode_into, decode_pbzm, decode_pbzm_chunk, decode_pbzm_chunk_prefix,
-    decode_with_limit, inspect_stream, is_lzraven_stream, list_pbzm_chunks, quantized_dict_size,
-    Error, PbzmReader, LZRAVEN_MAGIC, PBZM_MAGIC,
+    decode_with_limit, encode, encode_pbzm_with_options, encode_with_options, inspect_stream,
+    is_lzraven_stream, list_pbzm_chunks, quantized_dict_size, select_dict_index, BcjMode,
+    EncodeOptions, Error, PbzmReader, LZRAVEN_MAGIC, PBZM_MAGIC,
 };
 
 fn raw_stream(blocks: &[(u16, &[u8])]) -> Vec<u8> {
@@ -211,4 +213,111 @@ fn test_c_ffi_exports() {
     };
     assert_eq!(nc, msg.len());
     assert_eq!(&dst[..nc], msg);
+
+    // C FFI encode -> decode roundtrip
+    let big_msg = b"FFI encode-decode roundtrip test payload! ".repeat(20);
+    let mut comp_buf = vec![0u8; big_msg.len() * 2 + 1024];
+    let enc_n = unsafe {
+        lzraven::ffi::lzraven_encode(
+            comp_buf.as_mut_ptr(),
+            comp_buf.len(),
+            big_msg.as_ptr(),
+            big_msg.len(),
+        )
+    };
+    assert!(enc_n > 0 && enc_n < big_msg.len());
+    let mut dec_buf = vec![0u8; big_msg.len() + 64];
+    let dec_n = unsafe {
+        lzraven::ffi::lzraven_decode(
+            dec_buf.as_mut_ptr(),
+            dec_buf.len(),
+            comp_buf.as_ptr(),
+            enc_n,
+        )
+    };
+    assert_eq!(dec_n, big_msg.len());
+    assert_eq!(&dec_buf[..dec_n], big_msg.as_slice());
+}
+
+#[test]
+fn test_bcj_forward_inverse_bijectivity() {
+    let mut state = 0x1234_5678_9ABC_DEF0u64;
+    let mut next_u8 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as u8
+    };
+
+    // Random + dense E8/E9/BL/ADRP buffers across all flags and non-zero block offsets!
+    for &flags in &[0x002u16, 0x402, 0x802, 0xC02, 0x004, 0x006, 0x406, 0x806, 0xC06] {
+        for &len in &[63usize, 64, 65, 67, 128, 4096, 8197] {
+            let mut orig = vec![0u8; 4096 + len];
+            for (i, b) in orig.iter_mut().enumerate() {
+                *b = match i % 7 {
+                    0 => 0xE8,
+                    1 => 0xE9,
+                    2 => 0x00,
+                    3 => 0xFF,
+                    4 => 0x94,
+                    5 => 0x90,
+                    _ => next_u8(),
+                };
+            }
+            let mut buf = orig.clone();
+            apply_forward_bcj(&mut buf, 4096, len, flags);
+            apply_inverse_bcj(&mut buf, 4096, len, flags);
+            assert_eq!(buf, orig, "BCJ bijectivity failed flags=0x{flags:03x} len={len}");
+        }
+    }
+}
+
+#[test]
+fn test_encoder_and_pbzm_self_roundtrip() {
+    assert_eq!(select_dict_index(0), 0);
+    assert_eq!(select_dict_index(65536), 0);
+    assert_eq!(select_dict_index(65537), 1);
+    assert_eq!(select_dict_index(8 * 1024 * 1024), 28);
+
+    // Self roundtrip on empty, tiny, compressible, raw+BCJ, forced-coded, and pbzm multi-chunk
+    for data in [
+        vec![],
+        vec![0x42],
+        b"A".repeat(64),
+        b"Hello LZRAVEN encoder! ".repeat(500),
+    ] {
+        let comp = encode(&data);
+        assert_eq!(decode(&comp).unwrap(), data);
+    }
+
+    // Multi-chunk pbzm with small 4 KiB chunks (mix of compressible and incompressible chunks)
+    let mut mixed = b"Repeated structured record 0123456789\n".repeat(200);
+    let mut s = 0xCAFE_BABEu64;
+    for _ in 0..5000 {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        mixed.push(s as u8);
+    }
+    mixed.extend_from_slice(&b"Another compressible chunk! ".repeat(200));
+
+    let pbzm = encode_pbzm_with_options(&mixed, 4096, EncodeOptions::default());
+    let (_hdr, chunks) = list_pbzm_chunks(&pbzm).unwrap();
+    assert!(chunks.len() >= 3);
+    assert!(chunks.iter().any(|c| c.is_lzraven));
+    assert!(chunks.iter().any(|c| !c.is_lzraven));
+    assert_eq!(decode_pbzm(&pbzm).unwrap(), mixed);
+
+    // Forced raw+BCJ and forced coded+BCJ self-roundtrip
+    let sample = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".repeat(20);
+    for bcj in [BcjMode::None, BcjMode::ForceArm64(2), BcjMode::ForceX86, BcjMode::ForceBoth(3)] {
+        let c_coded = encode_with_options(
+            &sample,
+            EncodeOptions { bcj, force_coded: true, ..EncodeOptions::default() },
+        );
+        assert_eq!(decode(&c_coded).unwrap(), sample);
+        let c_raw = encode_with_options(
+            &sample,
+            EncodeOptions { bcj, force_raw: true, ..EncodeOptions::default() },
+        );
+        assert_eq!(decode(&c_raw).unwrap(), sample);
+    }
 }
