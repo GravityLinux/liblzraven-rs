@@ -250,6 +250,10 @@ fn decode_into_vec(input: &[u8], out: &mut Vec<u8>, opts: DecodeOptions) -> Resu
         let flags = (bhdr & 0xFFF) as u16;
         let avail = input.len() - off;
         if payload_size > avail {
+            if opts.prefix_stop_at.is_some() && !out.is_empty() {
+                terminated = true;
+                break;
+            }
             return Err(Error::TruncatedBlock {
                 block_index,
                 needed: payload_size,
@@ -465,7 +469,7 @@ fn decode_into_vec(input: &[u8], out: &mut Vec<u8>, opts: DecodeOptions) -> Resu
         }
     }
 
-    if !terminated {
+    if !terminated && !(opts.prefix_stop_at.is_some() && !out.is_empty()) {
         return Err(Error::MissingTerminator);
     }
 
